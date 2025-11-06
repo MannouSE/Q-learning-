@@ -17,34 +17,6 @@ from math import isfinite
 
 from math import isfinite
 
-def _solve_ll_exact3(solution, problem, rng=None):
-    """
-    Normalize various return shapes from solve_ll / solve_ll_exact
-    to a strict 3-tuple:
-      (ok: bool, ll_sol, ll_cost: float)
-    """
-    try:
-        res = solve_ll_exact(solution, problem, rng)
-    except TypeError:
-        res = solve_ll_exact(solution, problem)
-
-    # Case 1: already the right shape (ok, sol, cost)
-    if isinstance(res, tuple) and len(res) == 3:
-        ok, sol, cost = res
-        return bool(ok), sol, float(cost)
-
-    # Case 2: (ok, cost) → from your current solve_ll_exact
-    if isinstance(res, tuple) and len(res) == 2:
-        ok, cost = res
-        return bool(ok), solution if ok else None, float(cost)
-
-    # Case 3: raw cost
-    if isinstance(res, (int, float)):
-        cost = float(res)
-        return isfinite(cost), solution if isfinite(cost) else None, cost
-
-    # Fallback → failure
-    return False, None, float("inf")
 
 # ---------------------------
 # Centroid / embedding helpers
@@ -75,123 +47,170 @@ def find_nearest_centroid(solution: List[List[int]], centroids: List[List[float]
 
 def solve_ll(sol_or_route, problem, rng: Optional[random.Random] = None, return_trace: bool = False):
     """
-    Unified LL feasibility & cost under 'charge-to-full'.
-
-    Returns a consistent 4-tuple:
-      (ok: bool, same_input, ll_cost: float, trace)
-    where `trace` is:
-      - [] when return_trace=False
-      - For a route: list[{"i","j","stop","cost"}] per leg
-      - For a solution: list[route_trace]
+    Lower-Level EVRP solver (charge-to-full) that injects charging stations directly
+    into the route. Returns:
+        (ok: bool, ll_solution_with_stations, ll_cost: float, trace)
     """
+    # Precompute frequently accessed attributes
     D = problem.distance_matrix
     BMAX = problem.energy_capacity
-    alpha = getattr(problem, "energy_consumption", 0.0) or 1e-9  # avoid division by zero
+    alpha = getattr(problem, "energy_consumption", 1.0)
     stations = tuple(problem.stations or ())
     ev_range_km = BMAX / alpha
-  # Optional maps
-    detour_km = getattr(problem, "station_detour_km", {}) or {}       # extra distance per station b
-    price_map = getattr(problem, "station_energy_price", {}) or {}    # $/kWh per station b
-    wait_cost = getattr(problem, "station_wait_cost", {}) or {}       # $/visit per station b
-    price_def = getattr(problem, "energy_cost", 0.0) or 0.0
-    wait_def = getattr(problem, "waiting_cost", 0.0) or 0.0
 
-    # Prune: consider top-K nearest stations from node i
+    # Precompute station attributes with defaults
+    detour_km = getattr(problem, "station_detour_km", {}) or {}
+    price_map = getattr(problem, "station_energy_price", {}) or {}
+    wait_cost = getattr(problem, "station_wait_cost", {}) or {}
+    price_def = getattr(problem, "energy_cost", 0.0)
+    wait_def = getattr(problem, "waiting_cost", 0.0)
+
     K = getattr(problem, "k_nearest_stations", 5)
-    _cand_cache = {}  # i -> [b1, b2, ...]
+    init_soc = (getattr(problem, "init_soc_ratio", 1.0) or 1.0) * BMAX
+
+    # Cache for station candidates with distance precomputation
+    _cand_cache = {}
 
     def candidate_stations(i: int, j: int) -> List[int]:
-        lst = _cand_cache.get(i)
-        if lst is None:
-            lst = sorted(stations, key=lambda b: D[i][b] + detour_km.get(b, 0.0))[:K]
-            _cand_cache[i] = lst
-        # from full at b, must reach j
-        return [b for b in lst if D[b][j] <= ev_range_km]
+        """Get feasible stations between i and j with caching."""
+        if i not in _cand_cache:
+            # Pre-sort stations by distance + detour
+            _cand_cache[i] = sorted(stations,
+                                    key=lambda b: D[i][b] + detour_km.get(b, 0.0))[:K]
+
+        # Filter stations that can reach destination j
+        max_dist_to_j = ev_range_km
+        return [b for b in _cand_cache[i] if D[b][j] <= max_dist_to_j]
 
     def _one_route(route: List[int]):
-        if not route or len(route) < 2:
-            return True, 0.0, [] if return_trace else None
+        """Solve charging for a single route."""
+        if len(route) < 2:
+            result = (True, route, 0.0, [] if return_trace else None)
+            return result
 
-        soc = (getattr(problem, "init_soc_ratio", 1.0) or 1.0) * BMAX
+        soc = init_soc
         ll_cost = 0.0
         legs_trace = [] if return_trace else None
+        route_with_stations = [route[0]]  # start at depot
 
         for t in range(len(route) - 1):
             i, j = route[t], route[t + 1]
             need_direct = alpha * D[i][j]
 
-            # Direct drive if enough SoC
-
+            # Try direct drive first (common case optimization)
             if soc >= need_direct:
                 soc -= need_direct
-
+                route_with_stations.append(j)
                 if return_trace:
                     legs_trace.append({"i": i, "j": j, "stop": None, "cost": 0.0})
-                continue
-            #if soc < need_direct:
-                #print(f"⚡ Recharge needed before {j} (SOC={soc:.2f}, need={need_direct:.2f})")
-            # Otherwise pick cheapest feasible station (charge-to-full)
-            best_cost = float("inf"); best_b = None
+                else:
+                    pass
+
+
+            # Need charging - find best station
+            best_cost = float("inf")
+            best_b = None
+
             for b in candidate_stations(i, j):
-                need_ib = alpha * (D[i][b] + detour_km.get(b, 0.0))
+                # Check if we can reach station
+                detour_b = detour_km.get(b, 0.0)
+                need_ib = alpha * (D[i][b] + detour_b)
                 if need_ib > soc:
                     continue
-                soc_arr_b = soc - need_ib
-                energy_to_full = max(0.0, BMAX - soc_arr_b)
-                # from full at b, must reach j
-                if BMAX - alpha * D[b][j] < -1e-9:
+
+                # Check if station can reach destination
+                if BMAX < alpha * D[b][j] - 1e-9:
                     continue
 
-                detour_term = D[i][b] + detour_km.get(b, 0.0)
+                # Calculate cost
+                soc_arr_b = soc - need_ib
+                energy_to_full = BMAX - soc_arr_b  # Always positive due to need_ib check
                 wbk = wait_cost.get(b, wait_def)
                 rbk = price_map.get(b, price_def)
-                cand = detour_term + wbk + rbk * energy_to_full
-                if cand < best_cost:
-                    best_cost, best_b = cand, b
+                cand_cost = D[i][b] + detour_b + wbk + rbk * energy_to_full
+
+                if cand_cost < best_cost:
+                    best_cost, best_b = cand_cost, b
 
             if best_b is None:
-                # infeasible leg
-                return False, float("inf"), [] if return_trace else None
+                # No feasible station found
+                return False, route, float("inf"), [] if return_trace else None
 
-            # Apply stop at best_b: i->b (consume), charge to full, b->j (consume)
-            soc -= alpha * (D[i][best_b] + detour_km.get(best_b, 0.0))
-            soc = BMAX
-            soc -= alpha * D[best_b][j]
+            # Apply charging stop
+            detour_best = detour_km.get(best_b, 0.0)
+            soc -= alpha * (D[i][best_b] + detour_best)  # Travel to station
+            soc = BMAX  # Charge to full
+            soc -= alpha * D[best_b][j]  # Travel to destination
             ll_cost += best_cost
+
+            route_with_stations.extend([best_b, j])
 
             if return_trace:
                 legs_trace.append({"i": i, "j": j, "stop": best_b, "cost": best_cost})
 
+            # Validate SOC bounds
             if soc < -1e-9 or soc > BMAX + 1e-9:
-                return False, float("inf"), [] if return_trace else None
+                return False, route, float("inf"), [] if return_trace else None
 
-        return True, ll_cost, legs_trace
+        return True, route_with_stations, ll_cost, legs_trace
 
-    # Whole solution vs single route
-    if sol_or_route and isinstance(sol_or_route[0], list):
-        total = 0.0
+    # --- Main execution ---
+    is_multi_route = sol_or_route and isinstance(sol_or_route[0], list)
+
+    if is_multi_route:
+        total_cost = 0.0
+        ll_solution = []
         all_traces = [] if return_trace else None
-        for r in sol_or_route:
-            ok, c, tr = _one_route(r)
+
+        for route in sol_or_route:
+            ok, route_ll, cost, trace = _one_route(route)
             if not ok:
                 return False, sol_or_route, float("inf"), [] if return_trace else []
-            total += c
+
+            ll_solution.append(route_ll)
+            total_cost += cost
             if return_trace:
-                all_traces.append(tr)
+                all_traces.append(trace)
 
-        return True, sol_or_route, total, all_traces
+        return True, ll_solution, total_cost, all_traces
     else:
-        ok, c, tr = _one_route(sol_or_route)
-        return ok, sol_or_route, c, (tr if return_trace else [])
-
-
-# --- Backward-compat wrappers (keep your existing imports working) ---
-
+        ok, route_ll, cost, trace = _one_route(sol_or_route)
+        return ok, route_ll, cost, (trace if return_trace else [])
 def solve_ll_exact(sol_or_route, problem, rng: Optional[random.Random] = None):
     """Stable API: return exactly (ok: bool, ll_cost: float)."""
 
     ok, _same_input, ll_cost, _trace = solve_ll(sol_or_route, problem, rng, return_trace=False)
     return bool(ok), float(ll_cost)
+
+def _solve_ll_exact3(solution, problem, rng=None):
+    """
+    Normalize various return shapes from solve_ll / solve_ll_exact
+    to a strict 3-tuple:
+      (ok: bool, ll_sol, ll_cost: float)
+    """
+    try:
+        res = solve_ll_exact(solution, problem, rng)
+    except TypeError:
+        res = solve_ll_exact(solution, problem)
+
+    # Case 1: already the right shape (ok, sol, cost)
+    if isinstance(res, tuple) and len(res) == 3:
+        ok, sol, cost = res
+        return bool(ok), sol, float(cost)
+
+    # Case 2: (ok, cost) → from your current solve_ll_exact
+    if isinstance(res, tuple) and len(res) == 2:
+        ok, cost = res
+        return bool(ok), solution if ok else None, float(cost)
+
+    # Case 3: raw cost
+    if isinstance(res, (int, float)):
+        cost = float(res)
+        return isfinite(cost), solution if isfinite(cost) else None, cost
+
+    # Fallback → failure
+    return False, None, float("inf")
+
 
 def solve_ll_with_trace(sol_or_route, problem, rng=None):
     """
@@ -329,3 +348,14 @@ def heuristic_h4_similarity_based(parent, centroids, elite, problem, rng: random
     start = best_sol if best_sol is not None else parent
     return apply_ul_operator(start, problem, rng)
 #ok, sol, ll_cost, trace = heuristics.solve_ll(solution, problem, return_trace=True)
+def get_used_stations(ll_solution, problem):
+    """Extract all stations used in the solution"""
+    if ll_solution and isinstance(ll_solution[0], list):
+        # Multiple routes
+        stations = []
+        for route in ll_solution:
+            stations.extend([node for node in route if node in problem.stations])
+        return stations
+    else:
+        # Single route
+        return [node for node in ll_solution if node in problem.stations]
