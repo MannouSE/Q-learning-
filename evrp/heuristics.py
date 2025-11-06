@@ -267,11 +267,13 @@ def is_promising_ul(sol_or_route, problem) -> bool:
 
 def heuristic_h1_full_hierarchical(parent, elite, centroids, problem, rng):
     """
-    H1: Full hierarchical.
-      1) Add parent to elite with its cost & embedding.
-      2) Ensure centroids exist (compute here if missing).
-      3) Choose the elite solution whose embedding is closest to the nearest centroid of parent.
-      4) Mutate and return child.
+    H1: Full hierarchical (no perturbation).
+      1) Evaluate parent (includes LL computation).
+      2) Add parent to elite with its cost & embedding.
+      3) Ensure centroids exist (compute here if missing).
+      4) Choose the elite solution whose embedding is closest
+         to the nearest centroid of the parent.
+      5) Return that elite-guided solution (unperturbed).
     """
     c_parent = full_cost(parent, problem)  # UL distance + LL cost (inf if infeasible)
     update_elite_archive(
@@ -280,7 +282,7 @@ def heuristic_h1_full_hierarchical(parent, elite, centroids, problem, rng):
         max_size=getattr(problem, "elite_max", 120)
     )
 
-    centroids, _ = _ensure_centroids(elite, centroids, rng)   # <-- PASS RNG
+    centroids, _ = _ensure_centroids(elite, centroids, rng)
 
     start = parent
     if centroids:
@@ -295,15 +297,16 @@ def heuristic_h1_full_hierarchical(parent, elite, centroids, problem, rng):
             if best_e is not None:
                 start = best_e
 
-    return apply_ul_operator(start, problem, rng)
+    return start  # <-- no perturbation
 
 
 def heuristic_h2_selective_ll(parent, elite, problem, rng: random.Random = random):
     """
-    H2: Selective LL evaluation.
+    H2: Selective LL evaluation (no perturbation).
       - If UL-necessary checks pass, run LL; if feasible, store in elite.
-      - Always return a UL-perturbed child to keep exploration going.
+      - Returns either the improved LL solution or parent.
     """
+    result = parent
     if is_promising_ul(parent, problem):
         ok, ll_sol, ll_cost = _solve_ll_exact3(parent, problem, rng)
         if ok:
@@ -312,31 +315,32 @@ def heuristic_h2_selective_ll(parent, elite, problem, rng: random.Random = rando
                 dim=getattr(problem, "embed_dim", 256),
                 max_size=getattr(problem, "elite_max", 120)
             )
-    return apply_ul_operator(parent, problem, rng)
+            result = ll_sol
+    return result  # <-- no perturbation
 
 
 def heuristic_h3_relaxed_ll(parent, problem, rng: random.Random = random):
     """
-    H3: Relaxed / no LL checks (fast structural exploration).
+    H3: Relaxed LL (no perturbation).
+      - Skips full LL checks; used for fast structural exploration later.
     """
-    return apply_ul_operator(parent, problem, rng)
+    return parent  # <-- unchanged
 
 
 def heuristic_h4_similarity_based(parent, centroids, elite, problem, rng: random.Random = random):
     """
-    H4: Similarity-based start.
-      - Ensure centroids (compute here if missing).
-      - Start from the elite solution closest to the parent's nearest centroid, then mutate.
-      - Fallback to parent if no elite/centroids.
+    H4: Similarity-based (no perturbation).
+      1) Ensure centroids exist.
+      2) Start from the elite solution closest to parent's nearest centroid.
+      3) Return that elite-guided solution (unperturbed).
     """
-    centroids, _ = _ensure_centroids(elite, centroids, rng)  # <-- pass rng
-
+    centroids, _ = _ensure_centroids(elite, centroids, rng)
     if not centroids:
-        return apply_ul_operator(parent, problem, rng)
+        return parent
 
     ci = find_nearest_centroid(parent, centroids, problem)
     if ci < 0:
-        return apply_ul_operator(parent, problem, rng)
+        return parent
 
     target = centroids[ci]
     best_sol, best_d = None, float("inf")
@@ -345,9 +349,7 @@ def heuristic_h4_similarity_based(parent, centroids, elite, problem, rng: random
         if d < best_d:
             best_d, best_sol = d, sol
 
-    start = best_sol if best_sol is not None else parent
-    return apply_ul_operator(start, problem, rng)
-#ok, sol, ll_cost, trace = heuristics.solve_ll(solution, problem, return_trace=True)
+    return best_sol if best_sol is not None else parent
 def get_used_stations(ll_solution, problem):
     """Extract all stations used in the solution"""
     if ll_solution and isinstance(ll_solution[0], list):
